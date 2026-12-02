@@ -3,14 +3,16 @@
 //! Exposes:
 //! - `auth.AuthService` with role `RELAYER`
 //! - `block_engine.BlockEngineValidator` (`GetBlockEngineEndpoints` for P2C autoconfig)
-//! - `block_engine.BlockEngineRelayer` (Resell always on; Mev, TPU, count opt-in via `--enable-*`)
+//! - `block_engine.BlockEngineRelayer` (Resell always on; Mev, TPU, TPU-leader, count opt-in
+//!   via `--enable-*`)
 
 use {
     anyhow::Context,
     clap::Parser,
     common::{
-        AuthServiceImpl, LeaderScheduleCache, TokenStore, auth::require_bearer, log_p2c_batch,
-        TlsArgs, server_builder,
+        AuthServiceImpl, LeaderScheduleCache, TlsArgs, TokenStore,
+        auth::require_bearer,
+        log_p2c_batch, server_builder,
         tokens::{PURGE_INTERVAL, default_ttls},
         warn_if_bad_public_url,
     },
@@ -76,6 +78,11 @@ struct Args {
     #[arg(long, default_value_t = false)]
     enable_tpu_packet_stream: bool,
 
+    /// Accept StartExpiringTpuLeaderPacketStream (TPU txns while validator holds/consumes).
+    /// Off by default.
+    #[arg(long, default_value_t = false)]
+    enable_tpu_leader_packet_stream: bool,
+
     /// Accept StartP2cUpdateCountStream (per-slot counts). Off by default.
     #[arg(long, default_value_t = false)]
     enable_p2c_update_count: bool,
@@ -103,17 +110,19 @@ async fn main() -> anyhow::Result<()> {
         tokens,
         enable_mev_packet_stream: args.enable_mev_packet_stream,
         enable_tpu_packet_stream: args.enable_tpu_packet_stream,
+        enable_tpu_leader_packet_stream: args.enable_tpu_leader_packet_stream,
         enable_p2c_update_count: args.enable_p2c_update_count,
     };
 
     warn_if_bad_public_url(&args.public_url);
     info!(
         "P2C Server: listening on {} public_url={} resell_stream=true mev_stream={} \
-         tpu_stream={} update_count={}",
+         tpu_stream={} tpu_leader_stream={} update_count={}",
         args.bind,
         args.public_url,
         args.enable_mev_packet_stream,
         args.enable_tpu_packet_stream,
+        args.enable_tpu_leader_packet_stream,
         args.enable_p2c_update_count
     );
     server_builder(&args.tls, &args.public_url)?
@@ -185,6 +194,7 @@ struct BlockEngineRelayerImpl {
     tokens: Arc<TokenStore>,
     enable_mev_packet_stream: bool,
     enable_tpu_packet_stream: bool,
+    enable_tpu_leader_packet_stream: bool,
     enable_p2c_update_count: bool,
 }
 
@@ -199,6 +209,8 @@ impl BlockEngineRelayer for BlockEngineRelayerImpl {
     type StartExpiringMevPacketStreamStream =
         ReceiverStream<Result<StartExpiringPacketStreamResponse, Status>>;
     type StartExpiringTpuPacketStreamStream =
+        ReceiverStream<Result<StartExpiringPacketStreamResponse, Status>>;
+    type StartExpiringTpuLeaderPacketStreamStream =
         ReceiverStream<Result<StartExpiringPacketStreamResponse, Status>>;
     type StartP2cUpdateCountStreamStream =
         ReceiverStream<Result<StartExpiringPacketStreamResponse, Status>>;
@@ -235,13 +247,7 @@ impl BlockEngineRelayer for BlockEngineRelayerImpl {
         &self,
         request: Request<Streaming<PacketBatchUpdate>>,
     ) -> Result<Response<Self::StartExpiringPacketStreamStream>, Status> {
-        serve_packet_stream(
-            request,
-            &self.tokens,
-            "StartExpiringPacketStream",
-            "resell",
-        )
-        .await
+        serve_packet_stream(request, &self.tokens, "StartExpiringPacketStream", "resell").await
     }
 
     async fn start_expiring_mev_packet_stream(
@@ -253,13 +259,7 @@ impl BlockEngineRelayer for BlockEngineRelayerImpl {
                 "StartExpiringMevPacketStream disabled (pass --enable-mev-packet-stream)",
             ));
         }
-        serve_packet_stream(
-            request,
-            &self.tokens,
-            "StartExpiringMevPacketStream",
-            "mev",
-        )
-        .await
+        serve_packet_stream(request, &self.tokens, "StartExpiringMevPacketStream", "mev").await
     }
 
     async fn start_expiring_tpu_packet_stream(
@@ -271,11 +271,24 @@ impl BlockEngineRelayer for BlockEngineRelayerImpl {
                 "StartExpiringTpuPacketStream disabled (pass --enable-tpu-packet-stream)",
             ));
         }
+        serve_packet_stream(request, &self.tokens, "StartExpiringTpuPacketStream", "tpu").await
+    }
+
+    async fn start_expiring_tpu_leader_packet_stream(
+        &self,
+        request: Request<Streaming<PacketBatchUpdate>>,
+    ) -> Result<Response<Self::StartExpiringTpuLeaderPacketStreamStream>, Status> {
+        if !self.enable_tpu_leader_packet_stream {
+            return Err(Status::unimplemented(
+                "StartExpiringTpuLeaderPacketStream disabled \
+                 (pass --enable-tpu-leader-packet-stream)",
+            ));
+        }
         serve_packet_stream(
             request,
             &self.tokens,
-            "StartExpiringTpuPacketStream",
-            "tpu",
+            "StartExpiringTpuLeaderPacketStream",
+            "tpu_leader",
         )
         .await
     }
@@ -291,10 +304,7 @@ impl BlockEngineRelayer for BlockEngineRelayerImpl {
         }
 
         let ctx = require_bearer(&request, &self.tokens, Role::Relayer)?;
-        info!(
-            "P2C Server: StartP2cUpdateCountStream from {}",
-            ctx.pubkey
-        );
+        info!("P2C Server: StartP2cUpdateCountStream from {}", ctx.pubkey);
 
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(32);
@@ -306,14 +316,18 @@ impl BlockEngineRelayer for BlockEngineRelayerImpl {
                     Ok(count) => {
                         info!(
                             "P2C-UpdateCount: validator={} uuid={} slot={} scheduler_count={} \
-                             tpu_count={} total_count={} p2c_tpu_enabled={}",
+                             mev_count={} tpu_count={} tpu_leader_count={} total_count={} \
+                             p2c_tpu_enabled={} p2c_tpu_leader_enabled={}",
                             ctx.pubkey,
                             count.uuid,
                             count.slot,
                             count.scheduler_count,
+                            count.mev_count,
                             count.tpu_count,
+                            count.tpu_leader_count,
                             count.total_count,
-                            count.p2c_tpu_enabled
+                            count.p2c_tpu_enabled,
+                            count.p2c_tpu_leader_enabled
                         );
                     }
                     Err(err) => {

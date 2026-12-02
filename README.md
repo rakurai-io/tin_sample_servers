@@ -13,7 +13,7 @@
 | Crate | Purpose | What it does |
 |-------|---------|--------------|
 | [`bundles_server`](./bundles_server/) | Send orderflow to validators | Auth as `VALIDATOR`; push packets/bundles; advertise regions via discovery |
-| [`p2c_server`](./p2c_server/) | Receive post-pack updates | Auth as `RELAYER`; accept scheduler / TPU / count streams; advertise regions via discovery |
+| [`p2c_server`](./p2c_server/) | Receive post-pack updates | Auth as `RELAYER`; accept scheduler / TPU / TPU-leader / count streams; advertise regions via discovery |
 
 | Path | Auth role | Service | Direction |
 |------|-----------|---------|-----------|
@@ -30,6 +30,7 @@ Run one binary if you only need that path. One advertised URL for both paths nee
 | **Mev** | `StartExpiringMevPacketStream` | Validator is **leader** | Standard front-run-proof pre-conf for **backrun**; enabled when you share revenue through an [MCA](https://docs.rakurai.io/docs/services/rakurai_jito_private/rakurai_docs/transaction_inclusion/post_pack/mca). Reply bundles that include the original packet get an extra **20% virtual priority** |
 | **Resell** | `StartExpiringPacketStream` | Validator is **leader** | Standard front-run-proof pre-conf you **resell** to searchers; enabled when you share revenue through a [PSA](https://docs.rakurai.io/docs/services/rakurai_jito_private/rakurai_docs/transaction_inclusion/post_pack/psa); no 20% virtual priority boost |
 | **TPU** | `StartExpiringTpuPacketStream` | Validator is **not** leader | Non-leader transaction stream for **backrun**; enabled when you share revenue through an **MCA**; **not** front-run proof — do **not** resell to searchers |
+| **TPU-leader** | `StartExpiringTpuLeaderPacketStream` | Validator is in **Hold / Consume** (leader or about to be) | TPU transactions received around the validator's leader window, each with a per-tx postpack hash in `meta.addr`; requires `mev` + `tpu_leader` on the endpoint (**MCA** path) |
 
 Full definitions, payment rules, and wire details: [`p2c_server` README §2](./p2c_server/README.md#2-what-are-mev-resell-and-tpu-streams). Official docs: [Post-Pack Confirmations](https://docs.rakurai.io/docs/services/rakurai_jito_private/rakurai_docs/transaction_inclusion/post_pack/readme) · [Setup guide §8.1](https://docs.rakurai.io/docs/services/rakurai_jito_private/rakurai_docs/transaction_inclusion/setup_guide#81-differentiating-scheduler-vs-tpu).
 
@@ -64,6 +65,7 @@ Edit `get_block_engine_endpoints` in [`bundles_server/src/main.rs`](./bundles_se
 | `StartExpiringPacketStream` | always on | — | Resell | Leader-time pre-conf for reselling (no boost; no TPU) |
 | `StartExpiringMevPacketStream` | off | `--enable-mev-packet-stream` | Mev | Leader-time pre-conf for backrun (boost-eligible) |
 | `StartExpiringTpuPacketStream` | off | `--enable-tpu-packet-stream` | TPU | Non-leader transaction stream for backrun (**MCA**; not front-run proof) |
+| `StartExpiringTpuLeaderPacketStream` | off | `--enable-tpu-leader-packet-stream` | TPU-leader | TPU txns while the validator holds / consumes (**MCA**) |
 | `StartP2cUpdateCountStream` | off | `--enable-p2c-update-count` | Count | Per-slot send counts on those streams |
 
 Validators may open **Mev**, **Resell**, or **both** leader-time streams on the **same** connection (distinct `meta.addr` hashes). Tell streams apart by **which gRPC method** delivered the message (no `source` field). Details: [`p2c_server` README §2](./p2c_server/README.md#2-what-are-mev-resell-and-tpu-streams) · [docs.rakurai.io §8.1](https://docs.rakurai.io/docs/services/rakurai_jito_private/rakurai_docs/transaction_inclusion/setup_guide#81-differentiating-scheduler-vs-tpu).
@@ -117,6 +119,7 @@ Before sharing a URL, check discovery **and** auth on each host — see [Setup g
 | `--tls-cert` / `--tls-key` (`TLS_CERT` / `TLS_KEY`) | unset (no TLS) | both servers | PEM cert + key; set both to serve TLS (then use an `https://` `--public-url`) |
 | `--enable-mev-packet-stream` | false | `p2c_server` | Accept Mev Relayer RPC (otherwise `UNIMPLEMENTED`) |
 | `--enable-tpu-packet-stream` | false | `p2c_server` | Accept TPU Relayer RPC (otherwise `UNIMPLEMENTED`) |
+| `--enable-tpu-leader-packet-stream` | false | `p2c_server` | Accept TPU-leader Relayer RPC (otherwise `UNIMPLEMENTED`) |
 | `--enable-p2c-update-count` | false | `p2c_server` | Accept per-slot count Relayer RPC (otherwise `UNIMPLEMENTED`) |
 
 ---
